@@ -118,6 +118,22 @@ describe('refresh token rotation', () => {
     await expect(auth.fetch('/me')).rejects.toMatchObject({ code: 'network', message: 'No answer in time' });
   });
 
+  test('nor one that sends its headers and then nothing more', async () => {
+    const { launch, backend } = await phone();
+    const auth = await launch({
+      timeoutMs: 20,
+      fetch: async (input, init) => {
+        if (!String(input).endsWith('/refresh')) return backend.fetch(input, init);
+        const body = new ReadableStream({
+          start: (stream) => init!.signal!.addEventListener('abort', () => stream.error(new Error('aborted'))),
+        });
+        return new Response(body as never, { status: 200 });
+      },
+    });
+    await expect(auth.fetch('/me')).rejects.toMatchObject({ code: 'network', message: 'No answer in time' });
+    expect(auth.getState().status).toBe('signedIn');
+  });
+
   test('works with a server that does not rotate', async () => {
     const { store } = memoryStore();
     const answers = [{ access_token: 'a1', refresh_token: 'r1', expires_in: 1 }, { access_token: 'a2', expires_in: 900 }];
@@ -174,6 +190,42 @@ describe('late answers', () => {
     expect(backend.liveSessions()).toBe(0);
   });
 
+  test('nor does the refused refresh of the previous user', async () => {
+    const { auth, backend, net } = await phone();
+    backend.expireAccessTokens();
+    const slow = gate();
+    net.intercept = async (path, pass) => {
+      if (path !== '/auth/refresh') return pass();
+      await slow.passed;
+      return new Response('{}', { status: 401 });
+    };
+    const old = auth.fetch('/me').catch((error) => error.code);
+    await settle();
+    await auth.register({ email: 'ben@example.com', password: 'x' });
+    slow.open();
+    expect(await old).toBe('signed_out');
+    expect(auth.getState()).toMatchObject({ status: 'signedIn', user: { email: 'ben@example.com' } });
+    await settle();
+    expect(backend.liveSessions()).toBe(1); // the login ended the session it replaced
+  });
+
+  test('a session that ends by itself does not cancel the login that is running', async () => {
+    const { auth, backend, net } = await phone();
+    backend.endAllSessions();
+    backend.expireAccessTokens();
+    const slow = gate();
+    net.intercept = async (path, pass) => {
+      if (path === '/auth/login') await slow.passed;
+      return pass();
+    };
+    const login = auth.signIn(anna);
+    await expect(auth.fetch('/me')).rejects.toMatchObject({ code: 'signed_out' });
+    expect(auth.getState()).toMatchObject({ status: 'signedOut', reason: 'expired' });
+    slow.open();
+    expect(await login).toMatchObject({ email: anna.email });
+    expect(auth.getState().status).toBe('signedIn');
+  });
+
   test('the 401 of the previous user does not touch the session of the next one', async () => {
     const { auth, net, count } = await phone();
     const slow = gate();
@@ -221,6 +273,40 @@ describe('start and end', () => {
     expect(auth.getState()).toMatchObject({ status: 'signedIn', user: { email: anna.email } });
     await expect(auth.fetch('/me')).rejects.toMatchObject({ code: 'network' });
     expect(auth.getState().status).toBe('signedIn');
+  });
+
+  test('a keychain that cannot be read yet does not cost the session', async () => {
+    const memory = memoryStore();
+    let phoneLocked = false;
+    const store: SecretStore = {
+      ...memory.store,
+      get: (...args) =>
+        phoneLocked ? Promise.reject(new Error('interaction not allowed')) : memory.store.get(...args),
+    };
+    const { launch } = await phone({ store });
+    // iOS starts the app for a push while the phone is in a pocket.
+    phoneLocked = true;
+    const auth = await launch();
+    expect(auth.getState()).toEqual({ status: 'signedOut', reason: null });
+    await auth.start();
+    expect(auth.getState().status).toBe('signedOut');
+    phoneLocked = false;
+    await auth.start();
+    expect(auth.getState()).toMatchObject({ status: 'signedIn', user: { email: anna.email } });
+  });
+
+  test('after a login start() leaves the new session alone, even if the first read failed', async () => {
+    const memory = memoryStore();
+    let broken = true;
+    const store: SecretStore = {
+      ...memory.store,
+      get: (...args) => (broken ? Promise.reject(new Error('locked')) : memory.store.get(...args)),
+    };
+    const { auth, count } = await phone({ store });
+    broken = false;
+    await auth.start();
+    await auth.fetch('/me');
+    expect(count('/auth/refresh')).toBe(0);
   });
 
   test('a session that ran out while the app was closed is gone at the start', async () => {

@@ -65,7 +65,7 @@ function Root() {
 
   if (state.status === 'starting') return <Splash />;
   if (state.status === 'signedOut') return <Login expired={state.reason === 'expired'} />;
-  if (state.status === 'locked') return <Unlock name={state.user?.email} onPress={() => auth.unlock()} />;
+  if (state.status === 'locked') return <Unlock name={state.user?.email} onPress={() => auth.unlock().catch(showError)} />;
   return <Home />;
 }
 ```
@@ -129,8 +129,13 @@ connection right after the refresh asks again with the old token, and that is no
   react-native-keychain can be written without a prompt. Opaque tokens fit, most JWTs do not.
 - On Android a newly added fingerprint can open the lock too; react-native-keychain ties the key to the
   set of fingers only on iOS.
+- On Android the key stays open for five seconds after any unlock of the phone, a fixed value of
+  react-native-keychain. Somebody who opens your app right after the PIN screen may not be asked again.
+- The iOS keychain cannot be read while the phone is locked. If a push starts the app then, the state is
+  `signedOut` until the app comes to the front, where `useAuthLifecycle` reads it again.
 - The iOS keychain survives deleting the app. After a reinstall the old session is still there.
 - `signOut()` while offline or locked cannot revoke the token on the server.
+- `fetch` checks the address you give it, not where a redirect of that server leads.
 - No Apple or Facebook login: both need their own native SDK.
 
 ## Tests

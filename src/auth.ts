@@ -61,6 +61,8 @@ export function createAuth(options: AuthOptions) {
 
   const listeners = new Set<() => void>();
   let state: AuthState = { status: 'starting' };
+  /** The keychain could not be read, so `start()` may try once more. */
+  let unread = false;
   /** Only set while signed in. Every login makes a new object, so old answers recognise that they are late. */
   let session: Session | null = null;
   let attempt = 0;
@@ -70,6 +72,7 @@ export function createAuth(options: AuthOptions) {
 
   function setState(next: AuthState) {
     state = next;
+    unread = false;
     for (const listener of [...listeners]) listener();
   }
 
@@ -89,17 +92,21 @@ export function createAuth(options: AuthOptions) {
     }).catch(onStoreError);
   }
 
-  async function send(path: string, body: unknown): Promise<Response> {
+  async function send(path: string, body: unknown): Promise<{ response: Response; answer: any }> {
     // All requests of the app wait behind a refresh, so it must not hang for ever.
+    // That includes the body: headers may arrive and the rest never.
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await (options.fetch ?? fetch)(`${baseUrl}/auth/${path}`, {
+      const response = await (options.fetch ?? fetch)(`${baseUrl}/auth/${path}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+      const answer = await response.json().catch(() => null);
+      if (controller.signal.aborted) throw new Error('aborted');
+      return { response, answer };
     } catch (error) {
       throw new AuthError('network', controller.signal.aborted ? 'No answer in time' : String(error));
     } finally {
@@ -108,9 +115,8 @@ export function createAuth(options: AuthOptions) {
   }
 
   async function requestTokens(path: string, body: unknown, refreshToken?: string): Promise<TokenSet> {
-    const response = await send(path, body);
+    const { response, answer } = await send(path, body);
     const { status } = response;
-    const answer = await response.json().catch(() => null);
     if (status === 400 || status === 401) {
       throw new AuthError('invalid_credentials', answer?.error ?? 'Refused', status);
     }
@@ -152,7 +158,6 @@ export function createAuth(options: AuthOptions) {
   }
 
   function end(reason: SignOutReason): Promise<void> {
-    attempt += 1;
     session = null;
     clearTimeout(deadline);
     setState({ status: 'signedOut', reason });
@@ -201,14 +206,18 @@ export function createAuth(options: AuthOptions) {
       // Locked meanwhile: the token on disk is used up, so the new one has to be written all the same.
       if (state.status === 'locked' && lockedSession === current) await save(current);
       else revoke(tokens.refreshToken);
-      throw new AuthError(state.status === 'locked' ? 'locked' : 'signed_out', 'The session was closed');
+      throw closed();
     }
     // First the disk, then the use of the token: a crash in between must not lose the session.
     await save(current);
-    if (session !== current) throw new AuthError('signed_out', 'The session was closed');
+    if (session !== current) throw closed();
     enter(current);
     return tokens.accessToken;
   }
+
+  const closed = () =>
+    new AuthError(state.status === 'locked' ? 'locked' : 'signed_out', 'The session was closed');
+
   /** Which session `lock()` closed. Holds no token once a running refresh is done. */
   let lockedSession: Session | null = null;
 
@@ -228,14 +237,15 @@ export function createAuth(options: AuthOptions) {
   }
 
   function lock() {
-    if (!session?.guarded) return;
-    const closed = session;
+    // The state changes when the keychain has the token behind the lock, `guarded` already before.
+    if (!session?.guarded || state.status !== 'signedIn' || !state.biometricLock) return;
+    const leaving = session;
     session = null;
-    lockedSession = closed;
-    if (!closed.refreshing) forget(closed);
-    else closed.refreshing.catch(() => {}).finally(() => forget(closed));
+    lockedSession = leaving;
+    if (!leaving.refreshing) forget(leaving);
+    else leaving.refreshing.catch(() => {}).finally(() => forget(leaving));
     clearTimeout(deadline);
-    setState({ status: 'locked', user: closed.user });
+    setState({ status: 'locked', user: leaving.user });
   }
 
   async function unlockNow(): Promise<boolean> {
@@ -279,21 +289,32 @@ export function createAuth(options: AuthOptions) {
       return () => listeners.delete(listener);
     },
 
-    /** Restores the session of the last run. Needs no connection: the token is refreshed when it is used. */
+    /**
+     * Restores the session of the last run. Needs no connection: the token is refreshed when it is used.
+     * If the keychain could not be read (iOS refuses that while the phone is locked, for example when a
+     * push starts the app), the state is "signedOut", and calling it again tries again.
+     */
     async start(): Promise<void> {
-      if (state.status !== 'starting') return;
+      if (state.status !== 'starting' && !unread) return;
+      const before = state;
+      let failed = false;
       let profile: Profile | null = null;
       let token: string | null = null;
       try {
         profile = readProfile(await inStore(() => store.get(PROFILE, false)));
         if (profile && !profile.guarded) token = await inStore(() => store.get(TOKEN, false));
       } catch (error) {
+        failed = true;
         onStoreError(error);
       }
-      if (state.status !== 'starting') return;
+      if (state !== before) return;
       if (profile?.expiresAt && profile.expiresAt <= Date.now()) return end('expired');
       if (profile?.guarded) return setState({ status: 'locked', user: profile.user });
-      if (!profile || !token) return setState({ status: 'signedOut', reason: null });
+      if (!profile || !token) {
+        setState({ status: 'signedOut', reason: null });
+        unread = failed;
+        return;
+      }
       session = { ...profile, refreshToken: token, access: null, refreshing: null };
       enter(session);
     },
@@ -314,6 +335,7 @@ export function createAuth(options: AuthOptions) {
     async signOut(): Promise<void> {
       // Behind a lock the token is not readable, so the server cannot be told.
       if (session) revoke(session.refreshToken);
+      attempt += 1; // only here: a session that ends by itself must not cancel a login that is running
       await end('user');
     },
 
@@ -322,8 +344,6 @@ export function createAuth(options: AuthOptions) {
       const mine = current();
       const before = mine.guarded;
       if (before === on) return;
-      await mine.refreshing?.catch(() => {});
-      if (session !== mine) return void current();
       mine.guarded = on;
       const { refreshToken, user, expiresAt } = mine;
       try {

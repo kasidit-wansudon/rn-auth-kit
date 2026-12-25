@@ -17,3 +17,9 @@ test('takes the lifetime from the token, so that a wrong clock on the phone does
   expect(readTokens({ ...body, expires_in: 60 }, 5000)!.accessExpiresAt).toBe(65_000);
   expect(readTokens({ access_token: 'opaque', refresh_token: 'r' }, 5000)!.accessExpiresAt).toBeNull();
 });
+
+test('a numeric user id arrives as text, a user without id does not arrive', () => {
+  const body = { access_token: 'a', refresh_token: 'r' };
+  expect(readTokens({ ...body, user: { id: 42, name: 'Anna' } }, 0)!.user).toEqual({ id: '42', name: 'Anna' });
+  expect(readTokens({ ...body, user: { name: 'Anna' } }, 0)!.user).toBeNull();
+});

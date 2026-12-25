@@ -75,6 +75,12 @@ export function readTokens(body: any, now: number, oldRefreshToken?: string): To
     refreshToken,
     accessExpiresAt: lifetime === null ? null : now + lifetime * 1000,
     sessionExpiresAt: typeof session === 'number' ? now + session * 1000 : null,
-    user: typeof body.user?.id === 'string' ? body.user : null,
+    user: readUser(body.user),
   };
+}
+
+/** Many backends number their users; the app should not have to know. */
+function readUser(user: any): User | null {
+  const id = user?.id;
+  return typeof id === 'string' || typeof id === 'number' ? { ...user, id: String(id) } : null;
 }

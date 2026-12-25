@@ -48,6 +48,9 @@ test('locks after a minute in the background, not before', async () => {
   screen.getByText(anna.email);
   await away(60_000);
   screen.getByText(`Welcome back, ${anna.email}`);
+  await act(async () => void (await auth.unlock()));
+  await away(-5000); // the clock was turned back
+  screen.getByText(`Welcome back, ${anna.email}`);
   await userEvent.press(screen.getByRole('button', { name: 'Unlock' }));
   await screen.findByRole('button', { name: 'Sign out' });
 });
@@ -73,4 +76,17 @@ test('notices on return that the session ran out while timers stood still', asyn
   await render(<App auth={auth} />);
   await away(31 * 86_400_000);
   await waitFor(() => screen.getByText('Please sign in again'));
+});
+
+test('coming to the front reads the keychain again if that failed while the phone was locked', async () => {
+  const { store, launch } = await phone();
+  let phoneLocked = true;
+  const auth = await launch({
+    store: { ...store, get: (...args) => (phoneLocked ? Promise.reject(new Error('locked')) : store.get(...args)) },
+  });
+  await render(<App auth={auth} />);
+  screen.getByLabelText('Password');
+  phoneLocked = false;
+  await act(async () => appState('active'));
+  await screen.findByText(anna.email);
 });

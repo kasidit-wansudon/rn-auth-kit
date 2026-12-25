@@ -22,7 +22,11 @@ export function useAuthLifecycle(auth: Auth, { lockAfterMs }: { lockAfterMs?: nu
         // Android shows the PIN screen as another app. That is not leaving, and locking
         // here would undo the unlock that is just happening.
         leftAt = auth.isUnlocking() ? null : Date.now();
-      } else if (next === 'active' && leftAt !== null) {
+        return;
+      }
+      if (next !== 'active') return;
+      void auth.start(); // does something only if the keychain could not be read the first time
+      if (leftAt !== null) {
         const away = Date.now() - leftAt;
         leftAt = null;
         // Negative: somebody turned the clock back.

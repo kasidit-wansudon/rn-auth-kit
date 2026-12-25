@@ -76,6 +76,41 @@ test('locking during a refresh still saves the new token, otherwise unlocking wo
   expect((await auth.fetch('/me')).status).toBe(200);
 });
 
+test('locking while the new token is being written: nobody gets the access token any more', async () => {
+  const memory = memoryStore();
+  const writing = gate();
+  let slow = false;
+  const store: SecretStore = {
+    ...memory.store,
+    set: async (...args) => {
+      if (slow) await writing.passed;
+      await memory.store.set(...args);
+    },
+  };
+  const { auth, backend, count } = await phone({ store });
+  await auth.setBiometricLock(true);
+  backend.expireAccessTokens();
+  slow = true;
+  const request = auth.fetch('/me').catch((error) => error.code);
+  await settle();
+  auth.lock();
+  writing.open();
+  expect(await request).toBe('locked');
+  expect(count('/me')).toBe(1);
+  expect(auth.getState().status).toBe('locked');
+  expect(await auth.unlock()).toBe(true);
+  expect((await auth.fetch('/me')).status).toBe(200);
+});
+
+test('a session that ran out does not ask for the finger first', async () => {
+  const { launch, device } = await locked();
+  jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 86_400_000);
+  const auth = await launch();
+  jest.restoreAllMocks();
+  expect(auth.getState()).toEqual({ status: 'signedOut', reason: 'expired' });
+  expect(device.prompts).toBe(0);
+});
+
 test('logout while the prompt is open wins', async () => {
   const memory = memoryStore();
   const prompt = gate();
@@ -117,6 +152,49 @@ test('switching the lock on fails as a whole', async () => {
   await expect(auth.setBiometricLock(true)).rejects.toThrow('no fingerprint enrolled');
   expect(auth.getState()).toMatchObject({ status: 'signedIn', biometricLock: false });
   expect((await launch()).getState().status).toBe('signedIn');
+});
+
+test('lock() before the token is behind the lock waits for the next time, and loses nothing', async () => {
+  const memory = memoryStore();
+  const writing = gate();
+  const store: SecretStore = {
+    ...memory.store,
+    set: async (key, value, guarded) => {
+      if (guarded) {
+        await writing.passed;
+        throw new Error('no fingerprint enrolled');
+      }
+      await memory.store.set(key, value, guarded);
+    },
+  };
+  const { auth, launch } = await phone({ store });
+  const switching = auth.setBiometricLock(true).catch((error) => error.message);
+  await settle();
+  auth.lock();
+  expect(auth.getState().status).toBe('signedIn');
+  writing.open();
+  expect(await switching).toBe('no fingerprint enrolled');
+  expect((await (await launch()).fetch('/me')).status).toBe(200);
+});
+
+test('logout while the lock is being switched on wins', async () => {
+  const memory = memoryStore();
+  const writing = gate();
+  const store: SecretStore = {
+    ...memory.store,
+    set: async (key, value, guarded) => {
+      if (guarded) await writing.passed;
+      await memory.store.set(key, value, guarded);
+    },
+  };
+  const { auth } = await phone({ store });
+  const switching = auth.setBiometricLock(true);
+  await settle();
+  const out = auth.signOut();
+  writing.open();
+  await Promise.all([switching, out]);
+  expect(auth.getState()).toEqual({ status: 'signedOut', reason: 'user' });
+  expect(memory.phone.entries.size).toBe(0);
 });
 
 test('switching it off works without a prompt at the next start', async () => {

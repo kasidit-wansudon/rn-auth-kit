@@ -27,7 +27,7 @@ export function App({ auth }: { auth: Auth }) {
       return (
         <View>
           <Text>Welcome back, {state.user?.email}</Text>
-          <Button title="Unlock" onPress={() => auth.unlock()} />
+          <Button title="Unlock" onPress={() => auth.unlock().catch((error) => console.warn(error))} />
           <Button title="Use another account" onPress={() => auth.signOut()} />
         </View>
       );

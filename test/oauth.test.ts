@@ -47,7 +47,7 @@ test('state, nonce and challenge are new every time', async () => {
 test.each<[string, (good: string) => string, string]>([
   ['another state', (url) => url.replace('state=', 'state=x'), 'oauth'],
   ['no state, but an error', () => 'com.example.app:/oauth?error=access_denied', 'oauth'],
-  ['another address', (url) => url.replace('/oauth', '/oauth-evil'), 'oauth'],
+  ['another address', (url) => url.replace('/oauth?', '/oauth-evil?x&'), 'oauth'],
   ['two codes', (url) => `${url}&code=x`, 'oauth'],
   ['no code', (url) => url.replace(/code=\w+&/, ''), 'oauth'],
   ['the user said no', (url) => url.replace(/code=\w+/, 'error=access_denied'), 'cancelled'],
